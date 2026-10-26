@@ -1,0 +1,96 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mimic: pose from a video</title>
+<style>
+  :root { --bg:#fff; --fg:#1d2433; --muted:#5b6578; --line:#d9dde6; --accent:#2b6fd6; --warn:#b3261e; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#12151c; --fg:#e8ecf5; --muted:#9aa5c2; --line:#2c3447; --accent:#6ea2ff; --warn:#ff8a80; } }
+  body { margin:0; background:var(--bg); color:var(--fg); font:16px/1.5 system-ui, "Segoe UI", sans-serif; }
+  main { max-width:880px; margin:0 auto; padding:24px 16px 64px; }
+  h1 { font-size:1.4rem; margin:0 0 4px; }
+  p.lead { color:var(--muted); margin:0 0 20px; }
+  .row { display:flex; gap:12px; flex-wrap:wrap; align-items:center; margin-bottom:16px; }
+  button, input[type=file], input[type=password] { font:inherit; color:inherit; background:transparent; border:1px solid var(--line); border-radius:8px; padding:8px 12px; }
+  button { background:var(--accent); border-color:var(--accent); color:#fff; cursor:pointer; }
+  button:disabled { opacity:.5; cursor:wait; }
+  .stage { position:relative; display:inline-block; max-width:100%; }
+  video { display:block; max-width:100%; border-radius:8px; background:#000; }
+  canvas { position:absolute; inset:0; width:100%; height:100%; pointer-events:none; }
+  table { border-collapse:collapse; margin:16px 0; }
+  td, th { border:1px solid var(--line); padding:6px 12px; text-align:left; }
+  #msg.err { color:var(--warn); }
+  small { color:var(--muted); }
+</style>
+</head>
+<body>
+<main>
+  <h1>Mimic: pose from a video</h1>
+  <p class="lead">Upload a short clip with one person in it. The server tracks 33 body points with OpenCV 5 and the skeleton is drawn over your video. Nothing is stored: the file is deleted as soon as it is processed.</p>
+  <div class="row">
+    <input type="file" id="file" accept="video/*">
+    <input type="password" id="key" placeholder="API key (if required)" autocomplete="off">
+    <button id="go">Analyze</button>
+  </div>
+  <p id="msg" role="status"><small>Short clips work best (a few seconds to a minute).</small></p>
+  <div class="stage"><video id="vid" controls playsinline muted loop></video><canvas id="cv"></canvas></div>
+  <div id="result"></div>
+</main>
+<script>
+const LINKS = [[11,12],[11,13],[13,15],[12,14],[14,16],[11,23],[12,24],[23,24],[23,25],[25,27],[24,26],[26,28],[0,11],[0,12]];
+const $ = id => document.getElementById(id);
+let frames = [];
+const msg = (t, err) => { $("msg").textContent = t; $("msg").className = err ? "err" : ""; };
+
+function draw() {
+  const v = $("vid"), c = $("cv"), g = c.getContext("2d");
+  c.width = v.clientWidth; c.height = v.clientHeight;
+  g.clearRect(0, 0, c.width, c.height);
+  if (frames.length) {
+    let lo = 0, hi = frames.length - 1;
+    while (lo < hi) { const m = (lo + hi + 1) >> 1; if (frames[m].t <= v.currentTime) lo = m; else hi = m - 1; }
+    const lm = frames[lo].lm;
+    if (lm) {
+      const P = i => [lm[i][0] * c.width, lm[i][1] * c.height];
+      g.lineWidth = 3; g.strokeStyle = "#72d3e4";
+      for (const [a, b] of LINKS) { const pa = P(a), pb = P(b); g.beginPath(); g.moveTo(pa[0], pa[1]); g.lineTo(pb[0], pb[1]); g.stroke(); }
+      g.fillStyle = "#ffa24a";
+      for (let i = 0; i < 33; i++) { const p = P(i); g.beginPath(); g.arc(p[0], p[1], 4, 0, 6.3); g.fill(); }
+    }
+  }
+  requestAnimationFrame(draw);
+}
+
+$("go").onclick = async () => {
+  const f = $("file").files[0];
+  if (!f) { msg("Choose a video first.", true); return; }
+  $("go").disabled = true; msg("Analyzing... this can take a little while."); $("result").innerHTML = ""; frames = [];
+  try {
+    const fd = new FormData(); fd.append("file", f);
+    const headers = $("key").value ? { "X-API-Key": $("key").value } : {};
+    const r = await fetch("/v1/video", { method: "POST", body: fd, headers });
+    const j = await r.json();
+    if (!r.ok) throw new Error(j.detail || r.statusText);
+    frames = j.frames;
+    $("vid").src = URL.createObjectURL(f); $("vid").play().catch(() => {});
+    const s = j.summary, e = j.environment, rows = [
+      ["Frames analyzed", j.video.frames + (j.video.truncated ? " (clip was cut at the limit)" : "")],
+      ["Frames with a person", s.frames_with_person_pct + "%"],
+      ["Time per frame (mean / 95th percentile)", s.inference_ms_mean + " ms / " + s.inference_ms_p95 + " ms"],
+      ["Throughput", s.throughput_fps + " frames per second"],
+      ["Detector re-run on", s.redetect_pct + "% of frames"],
+      ["Ran on", e.machine + ", " + e.cpu_count + " CPUs, OpenCV " + e.opencv + ", model " + e.model]];
+    $("result").innerHTML = "<table>" + rows.map(r => "<tr><th>" + r[0] + "</th><td></td></tr>").join("") + "</table>";
+    $("result").querySelectorAll("td").forEach((td, i) => td.textContent = rows[i][1]);
+    const blob = new Blob([JSON.stringify(j.frames)], { type: "application/json" });
+    const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = "animation.json"; a.textContent = "Download the landmarks as JSON";
+    $("result").appendChild(a);
+    msg("Done.");
+  } catch (err) { msg("Failed: " + err.message, true); }
+  $("go").disabled = false;
+};
+requestAnimationFrame(draw);
+</script>
+</body>
+</html>
